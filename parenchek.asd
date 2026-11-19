@@ -1,5 +1,5 @@
 (asdf:defsystem #:parenchek
-  :description "A library for checking Lisp-family delimiter balance."
+  :description "A library for checking Lisp-family delimiter balance with heuristic hints"
   :author      "Lambda Symbolics OÜ"
   :license     "COLL-Attribution"
   :version     "0.1.0"

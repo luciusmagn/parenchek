@@ -1,5 +1,5 @@
 (defpackage #:parenchek
-  (:documentation "Check delimiter balance in Common Lisp, Scheme, and Clojure source.")
+  (:documentation "Count paren balance in Common Lisp, Scheme, and Clojure source code, with indentation-based heuristics for where the paren maybe missing/extra")
   (:use #:cl)
   (:import-from #:serapeum
                 #:->)

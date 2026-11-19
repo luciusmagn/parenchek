@@ -1,10 +1,9 @@
 ;;;; -- Source Check Tools --
 
-;;; qlot installs a project's dependencies by reading its system definitions.
-;;; This system names cheque, the source checker ./script/check loads, so
-;;; installing checks/qlfile also installs cheque's own dependencies. Nothing
-;;; loads it.
+;;; qlot installs project deps by reading ASDF system definitions.
+;;; This system declares cheque, the source checker loaded by the ./script/check script.
+;;; This is so that installing checks/qlfile also installs cheque's own dependencies.
 
 (asdf:defsystem #:parenchek-check-tools
-  :description "The development tools parenchek's source checks load."
+  :description "The devel tools loaded for parenchek's source checks."
   :depends-on  (#:cheque))
