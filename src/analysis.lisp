@@ -137,9 +137,10 @@
   (not (null (member language '(:common-lisp :scheme)))))
 
 (-> lisp-source-balance--scan
-    (keyword string &key (:issue-limit (option (integer 0))))
+    (keyword string &key (:issue-limit (option (integer 0)))
+             (:depths (option simple-vector)) (:whitespace (option simple-bit-vector)))
     (values list (integer 0)))
-(defun lisp-source-balance--scan (language content &key issue-limit)
+(defun lisp-source-balance--scan (language content &key issue-limit depths whitespace)
   "Return retained unmatched delimiter issues and the total issue count.
 
   The scanner ignores delimiters in strings, line comments, nested block comments,
@@ -147,7 +148,8 @@
   directives, and language-specific character literals. Scheme #; and Clojure #_
   datum-discard markers do not suppress delimiter checking of what follows because
   the reader must still parse the discarded datum. ISSUE-LIMIT bounds retained
-  diagnostics without stopping analysis."
+diagnostics without stopping analysis. Fill DEPTHS and WHITESPACE, when supplied,
+with zero-based delimiter depths and a mask of unprotected reader whitespace."
   (let ((index                0)
         (line                 1)
         (column               1)
@@ -156,6 +158,8 @@
         (issues               nil)
         (issue-count          0)
         (retained-issue-count 0)
+        (common-lisp-p        (eq language ':common-lisp))
+        (token-p              nil)
         (in-string-p          nil)
         (string-escaped-p     nil)
         (in-escaped-symbol-p  nil)
@@ -227,9 +231,10 @@
                 :column    column))
 
              (consume-line-comment ()
-               "Advance to, but not through, the current line ending."
+               "Advance through the line ending without marking it as whitespace."
                (loop while (and (peek) (not (char= (peek) #\Newline)))
-                     do (advance-one)))
+                     do (advance-one))
+               (advance-one))
 
              (consume-character-token (prefix-length)
                "Consume one reader character literal after PREFIX-LENGTH characters."
@@ -243,7 +248,26 @@
                                   (not
                                    (lisp-source-balance--reader-token-delimiter-p
                                     (peek))))
-                           do (advance-one)))))))
+                             do (advance-one))))))
+
+             (consume-common-lisp-dispatch ()
+               "Consume a # dispatch prefix, leaving an opening list for the main loop."
+               (advance-one)
+               (loop while (and (peek) (digit-char-p (peek) 10))
+                     do (advance-one))
+               (case (peek)
+                 (#\(
+                  nil)
+                 (#\|
+                  (setf block-comment-depth 1)
+                  (advance-one))
+                 (#\\
+                  (consume-character-token 1))
+                 (#\:
+                  (setf token-p t)
+                  (advance-one))
+                 (otherwise
+                  (advance-one)))))
       (loop while (< index content-length)
             for character = (peek)
             for next = (peek 1)
@@ -294,7 +318,9 @@
                        next
                        (char= next #\!))
                   (consume-line-comment))
-                 ((and (lisp-source-balance--block-comments-p language)
+                 ((and common-lisp-p (not token-p) (char= character #\#))
+                  (consume-common-lisp-dispatch))
+                 ((and (eq language ':scheme)
                        (char= character #\#)
                        next
                        (char= next #\|))
@@ -305,13 +331,13 @@
                        next
                        (char= next #\;))
                   (advance 2))
-                 ((and (member language '(:common-lisp :scheme))
+                 ((and (eq language ':scheme)
                        (char= character #\#)
                        next
                        (char= next #\\))
                   (consume-character-token 2))
-                 ((and (eq language ':common-lisp)
-                       (char= character #\\))
+                 ((and common-lisp-p (char= character #\\))
+                  (setf token-p t)
                   (advance 2))
                  ((and (eq language ':scheme)
                        (char= character #\\)
@@ -326,18 +352,31 @@
                        (char= character #\\))
                   (consume-character-token 1))
                  ((char= character #\")
-                  (setf in-string-p t)
+                  (setf in-string-p t token-p nil)
                   (advance-one))
                  ((and (lisp-source-balance--escaped-symbols-p language)
                        (char= character #\|))
-                  (setf in-escaped-symbol-p t)
+                  (setf in-escaped-symbol-p t token-p t)
                   (advance-one))
                  ((char= character #\;)
+                  (setf token-p nil)
                   (consume-line-comment))
+                 ((lisp-source-balance--whitespace-p character)
+                  (setf token-p nil)
+                  (when whitespace
+                    (setf (sbit whitespace index) 1))
+                  (advance-one))
+                 ((and common-lisp-p (find character "'`," :test #'char=))
+                  (setf token-p nil)
+                  (advance (if (and (char= character #\,) next (find next "@." :test #'char=)) 2 1)))
                  ((lisp-source-balance--opening-delimiter-p language character)
+                  (setf token-p nil)
+                  (when depths
+                    (setf (svref depths index) (fill-pointer stack)))
                   (vector-push-extend (delimiter-at-current) stack)
                   (advance-one))
                  ((lisp-source-balance--closing-delimiter-p language character)
+                  (setf token-p nil)
                   (if (zerop (fill-pointer stack))
                       (record-issue
                        ':unexpected-close
@@ -356,8 +395,11 @@
                            :delimiter-column    column
                            :opener              opener
                            :expected-character  expected))))
+                  (when depths
+                    (setf (svref depths index) (fill-pointer stack)))
                   (advance-one))
                  (t
+                  (setf token-p t)
                   (advance-one))))
       (loop for opener across stack
             do
@@ -368,6 +410,24 @@
                 (lisp-source-balance--expected-closer
                  (lisp-source-delimiter-character opener))))
       (values (nreverse issues) issue-count))))
+
+(-> common-lisp-delimiter-depths
+    (string &key (:whitespace-p boolean)) (values simple-vector (option simple-bit-vector)))
+(defun common-lisp-delimiter-depths (source &key whitespace-p)
+  "Return structural parenthesis depths indexed by character position in SOURCE.
+
+Non-delimiter slots are NIL. An opener and its closer have the same zero-based
+nesting depth; unexpected closers have depth zero. Incomplete input is accepted.
+With WHITESPACE-P, return a second value with 1 at unprotected reader whitespace
+and 0 elsewhere; otherwise return NIL. Both vectors have the length of SOURCE."
+  (let ((depths     (make-array (length source) :initial-element nil))
+        (whitespace (when whitespace-p
+                      (make-array (length source) :element-type 'bit :initial-element 0))))
+    (lisp-source-balance--scan ':common-lisp source
+                              :issue-limit 0
+                              :depths      depths
+                              :whitespace  whitespace)
+    (values depths whitespace)))
 
 (-> lisp-source-balance-issues (pathname string) list)
 (defun lisp-source-balance-issues (path content)
